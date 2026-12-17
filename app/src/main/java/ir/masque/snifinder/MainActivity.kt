@@ -1,7 +1,9 @@
 package ir.masque.snifinder
 
 import android.Manifest
+import android.app.Activity
 import android.content.pm.PackageManager
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -19,7 +21,17 @@ class MainActivity : ComponentActivity() {
 
     private val notifPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { /* optional notification permission on Android 13+ */ }
+    ) { /* optional notification permission */ }
+
+    private val vpnConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            vm.startVpnAfterConsent()
+        } else {
+            vm.onVpnConsentDenied()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,8 +46,23 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             MasqueTheme {
-                MasqueAppScreen(vm)
+                MasqueAppScreen(
+                    vm = vm,
+                    onRequestStartVpn = {
+                        val prepIntent = VpnService.prepare(this)
+                        if (prepIntent != null) {
+                            vpnConsentLauncher.launch(prepIntent)
+                        } else {
+                            vm.startVpnAfterConsent()
+                        }
+                    },
+                )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        vm.refreshNetworkStatus()
     }
 }

@@ -12,8 +12,8 @@ android {
         applicationId = "ir.masque.snifinder"
         minSdk = 26
         targetSdk = 35
-        versionCode = 200
-        versionName = "2.0.0"
+        versionCode = 300
+        versionName = "3.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -45,7 +45,6 @@ android {
 
     packaging {
         jniLibs {
-            // Ensures bundled libusque.so is extracted to nativeLibraryDir so ProcessBuilder can execute it on Android 10-15
             useLegacyPackaging = true
         }
         resources {
@@ -67,6 +66,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
+    implementation("com.google.zxing:core:3.5.3")
 
     testImplementation("junit:junit:4.13.2")
 }

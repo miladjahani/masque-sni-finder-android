@@ -14,11 +14,8 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Pure-Kotlin RFC 9000 / RFC 9001 QUIC v1 Initial Packet Probe with Custom SNI.
- *
- * Crafts a standards-compliant encrypted QUIC v1 Initial packet (>=1242 bytes,
- * 20-byte DCID required by Cloudflare WARP, HKDF-SHA256 initial keys, AES-128-GCM
- * payload + AES-ECB header protection, TLS 1.3 ClientHello with custom SNI & ALPN h3).
+ * Pure-Kotlin RFC 9000 / RFC 9001 QUIC v1 Initial Packet Probe with Custom SNI
+ * + optional Aether-style RFC 5389 STUN Binding Request prefix to open strict UDP flows.
  */
 object QuicInitialProbe {
 
@@ -28,6 +25,17 @@ object QuicInitialProbe {
         0xcc.toByte(), 0xbb.toByte(), 0x7f, 0x0a
     )
     private val rng = SecureRandom()
+
+    /** Build a standards-compliant 20-byte RFC 5389 STUN Binding Request (Aether-style UDP opener). */
+    fun buildStunBindingRequest(): ByteArray {
+        val txId = ByteArray(12).also { rng.nextBytes(it) }
+        return ByteBuffer.allocate(20)
+            .putShort(0x0001)       // Binding Request
+            .putShort(0x0000)       // Length = 0
+            .putInt(0x2112A442)     // Magic Cookie
+            .put(txId)
+            .array()
+    }
 
     private fun hkdfExtract(salt: ByteArray, ikm: ByteArray): ByteArray {
         val mac = Mac.getInstance("HmacSHA256")
@@ -72,7 +80,6 @@ object QuicInitialProbe {
             ext.write(payload)
         }
 
-        // 1. SNI (0x0000)
         val sniBytes = sni.toByteArray(Charsets.US_ASCII)
         val sniPayload = ByteArrayOutputStream().apply {
             val listLen = 3 + sniBytes.size
@@ -82,14 +89,10 @@ object QuicInitialProbe {
             write(sniBytes)
         }.toByteArray()
         writeExt(0x0000, sniPayload)
-
-        // 2. supported_versions (0x002b) -> TLS 1.3
         writeExt(0x002B, byteArrayOf(2, 0x03, 0x04))
-        // 3. supported_groups (0x000a) -> x25519, secp256r1
         writeExt(0x000A, byteArrayOf(0, 4, 0x00, 0x1D, 0x00, 0x17))
-        // 4. signature_algorithms (0x000d)
         writeExt(0x000D, byteArrayOf(0, 8, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03))
-        // 5. key_share (0x0033)
+
         val ksPub = ByteArray(32).also { rng.nextBytes(it) }
         val ks = ByteArrayOutputStream().apply {
             write(0); write(36)
@@ -98,7 +101,6 @@ object QuicInitialProbe {
         }.toByteArray()
         writeExt(0x0033, ks)
 
-        // 6. ALPN (0x0010)
         val alpnB = alpn.toByteArray(Charsets.US_ASCII)
         val alpnPayload = ByteArrayOutputStream().apply {
             val l = 1 + alpnB.size
@@ -108,7 +110,6 @@ object QuicInitialProbe {
         }.toByteArray()
         writeExt(0x0010, alpnPayload)
 
-        // 7. quic_transport_parameters (0x0039)
         val tp = ByteArrayOutputStream()
         fun addTp(id: Long, value: Long) {
             val v = MasquePackets.encodeVarint(value)
@@ -127,7 +128,7 @@ object QuicInitialProbe {
         val body = ByteArrayOutputStream().apply {
             write(byteArrayOf(0x03, 0x03))
             write(randomBytes)
-            write(0) // session id len
+            write(0)
             write(byteArrayOf(0, 6, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03))
             write(byteArrayOf(1, 0))
             write((extBytes.size ushr 8) and 0xFF); write(extBytes.size and 0xFF)
@@ -199,12 +200,23 @@ object QuicInitialProbe {
         return out + ciphertext
     }
 
-    fun probe(endpoint: String, port: Int, sni: String, timeoutMs: Int = 3500): TunnelTestResult {
+    fun probe(
+        endpoint: String,
+        port: Int,
+        sni: String,
+        enableStunPrefix: Boolean = true,
+        operatorTag: String = "",
+        timeoutMs: Int = 3500,
+    ): TunnelTestResult {
         var sock: DatagramSocket? = null
         return try {
             val pktBytes = buildQuicV1InitialPacket(sni = sni, alpn = "h3")
             sock = DatagramSocket().apply { soTimeout = timeoutMs }
             val addr = InetAddress.getByName(endpoint)
+            if (enableStunPrefix) {
+                val stun = buildStunBindingRequest()
+                sock.send(DatagramPacket(stun, stun.size, addr, port))
+            }
             val t0 = System.nanoTime()
             sock.send(DatagramPacket(pktBytes, pktBytes.size, addr, port))
             val rxBuf = ByteArray(2048)
@@ -225,6 +237,7 @@ object QuicInitialProbe {
                     packetLossPct = 0.0,
                     icmpReceived = 1,
                     icmpSent = 1,
+                    operatorTag = operatorTag,
                 ).withComputedScore()
             } else {
                 TunnelTestResult(
@@ -233,6 +246,7 @@ object QuicInitialProbe {
                     port = port,
                     sni = sni,
                     stage = TunnelStage.FAILED,
+                    operatorTag = operatorTag,
                     error = "پاسخ غیرمعتبر UDP",
                 )
             }
@@ -243,6 +257,7 @@ object QuicInitialProbe {
                 port = port,
                 sni = sni,
                 stage = TunnelStage.FAILED,
+                operatorTag = operatorTag,
                 error = e.message ?: "QUIC timeout",
             )
         } finally {

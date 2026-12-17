@@ -21,7 +21,7 @@ class PreferencesStore(context: Context) {
 
     fun saveResults(results: List<TunnelTestResult>) {
         val arr = JSONArray()
-        results.forEach { arr.put(it.toJson()) }
+        results.take(250).forEach { arr.put(it.toJson()) }
         prefs.edit().putString(KEY_RESULTS, arr.toString()).apply()
     }
 
@@ -33,14 +33,13 @@ class PreferencesStore(context: Context) {
         }.getOrDefault(emptyList())
     }
 
-    fun saveSnis(snis: List<String>) {
-        prefs.edit().putString(KEY_SNIS, snis.joinToString("\n")).apply()
+    fun saveCustomSnis(snis: List<String>) {
+        prefs.edit().putString(KEY_CUSTOM_SNIS, snis.joinToString("\n")).apply()
     }
 
-    fun loadSnis(): List<String> {
-        val raw = prefs.getString(KEY_SNIS, null) ?: return MasqueScanner.DEFAULT_SNIS
+    fun loadCustomSnis(): List<String> {
+        val raw = prefs.getString(KEY_CUSTOM_SNIS, null) ?: return emptyList()
         return raw.lines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
-            .ifEmpty { MasqueScanner.DEFAULT_SNIS }
     }
 
     fun saveEndpoints(endpoints: List<String>) {
@@ -56,7 +55,7 @@ class PreferencesStore(context: Context) {
     companion object {
         private const val KEY_ACCOUNT = "warp_account_json"
         private const val KEY_RESULTS = "scan_results_json"
-        private const val KEY_SNIS = "custom_snis"
+        private const val KEY_CUSTOM_SNIS = "custom_snis_v3"
         private const val KEY_ENDPOINTS = "custom_endpoints"
     }
 }

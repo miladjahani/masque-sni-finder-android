@@ -26,13 +26,30 @@
             </intent-filter>
         </activity>
 
+        <!-- Real System-Wide Android VpnService + Auto-Failover Watchdog -->
         <service
-            android:name=".service.MasqueTunnelService"
-            android:exported="false"
-            android:foregroundServiceType="specialUse">
+            android:name=".service.MasqueVpnService"
+            android:exported="true"
+            android:foregroundServiceType="specialUse"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="MASQUE proxy tunnel watchdog and auto-failover" />
+                android:value="System-wide MASQUE VPN tunnel with auto-failover" />
+        </service>
+
+        <!-- Quick Settings Tile for 1-Tap MASQUE VPN toggle -->
+        <service
+            android:name=".service.MasqueTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_launcher_foreground"
+            android:label="MASQUE VPN"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
         </service>
     </application>
 </manifest>

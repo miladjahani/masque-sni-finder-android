@@ -52,9 +52,17 @@ data class WarpMasqueAccount(
 }
 
 enum class ScanMode(val labelFa: String) {
-    AUTO("خودکار (H2 + H3)"),
-    H2_ONLY("HTTP/2 TCP (ضد فیلتر UDP)"),
-    H3_ONLY("HTTP/3 QUIC (UDP)"),
+    AUTO("خودکار H2+H3"),
+    H2_ONLY("HTTP/2 TCP"),
+    H3_ONLY("HTTP/3 QUIC"),
+}
+
+enum class ExportFormat(val labelFa: String) {
+    AETHER("مکمل Aether"),
+    URI_QR("لینک + QR"),
+    SINGBOX("Husi / sing-box"),
+    USQUE("usque CLI"),
+    CSV_REPORT("گزارش CSV/TXT"),
 }
 
 enum class TunnelStage {
@@ -64,8 +72,16 @@ enum class TunnelStage {
     TUNNEL_VERIFIED,
 }
 
+data class NetworkStatus(
+    val isConnected: Boolean = true,
+    val isAnyVpnActive: Boolean = false,
+    val isOtherVpnActive: Boolean = false,
+    val transportLabel: String = "نامشخص",
+    val operatorName: String = "",
+)
+
 data class TunnelTestResult(
-    val transport: String, // "h2" or "h3"
+    val transport: String,
     val endpoint: String,
     val port: Int,
     val sni: String,
@@ -80,6 +96,7 @@ data class TunnelTestResult(
     val icmpReceived: Int = 0,
     val icmpSent: Int = 0,
     val connectStatus: Int? = null,
+    val operatorTag: String = "",
     val error: String? = null,
     val score: Double = 0.0,
 ) {
@@ -116,6 +133,7 @@ data class TunnelTestResult(
         put("tunnelRttAvgMs", tunnelRttAvgMs)
         put("packetLossPct", packetLossPct)
         put("dnsVerified", dnsVerified)
+        put("operatorTag", operatorTag)
         put("score", score)
         put("error", error)
     }
@@ -133,6 +151,7 @@ data class TunnelTestResult(
             tunnelRttAvgMs = if (obj.isNull("tunnelRttAvgMs")) null else obj.optDouble("tunnelRttAvgMs"),
             packetLossPct = obj.optDouble("packetLossPct", 100.0),
             dnsVerified = obj.optBoolean("dnsVerified", false),
+            operatorTag = obj.optString("operatorTag", ""),
             score = obj.optDouble("score", 0.0),
             error = obj.optString("error").ifBlank { null },
         )
@@ -141,6 +160,7 @@ data class TunnelTestResult(
 
 data class TunnelRuntimeState(
     val isRunning: Boolean = false,
+    val isVpnActive: Boolean = false,
     val statusText: String = "متوقف",
     val activeTransport: String = "-",
     val activeEndpoint: String = "-",
@@ -148,5 +168,10 @@ data class TunnelRuntimeState(
     val socksPort: Int = 1080,
     val lastRttMs: Double? = null,
     val edgeColo: String = "-",
+    val rxBytesPerSec: Long = 0L,
+    val txBytesPerSec: Long = 0L,
+    val totalRxBytes: Long = 0L,
+    val totalTxBytes: Long = 0L,
+    val failoverCount: Int = 0,
     val logs: List<String> = emptyList(),
 )

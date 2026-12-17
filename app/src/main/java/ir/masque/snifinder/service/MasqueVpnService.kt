@@ -3,11 +3,15 @@ package ir.masque.snifinder.service
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.TrafficStats
+import android.net.VpnService
 import android.os.Build
-import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.system.Os
+import android.system.OsConstants
 import androidx.core.app.NotificationCompat
 import ir.masque.snifinder.data.PreferencesStore
 import ir.masque.snifinder.engine.H2MasqueVerifier
@@ -33,65 +37,175 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Foreground Service managing the real MASQUE tunnel with Auto-Failover Watchdog.
+ * Real System-Wide Android VpnService + Auto-Failover Watchdog.
  *
- * Uses the bundled native `libusque.so` binary from `applicationInfo.nativeLibraryDir`
- * to expose a real local SOCKS5 proxy on `127.0.0.1:<socksPort>`, monitors actual
- * `/cdn-cgi/trace` egress every 15s, and automatically rotates SNI/Endpoint/Transport
- * (H3 <-> H2) whenever the active path stalls or drops.
+ * 1. Establishes a real Android TUN interface (`10.10.0.2/30`), automatically replacing
+ *    any conflicting third-party VPN on the device.
+ * 2. Runs bundled native `libusque.so` (MASQUE H2/H3 -> SOCKS5 127.0.0.1:1080).
+ * 3. Bridges Android TUN -> SOCKS5 via bundled `libtun2socks.so` (`hev-socks5-tunnel`).
+ * 4. Monitors live throughput (Rx/Tx bytes/sec) + real `/cdn-cgi/trace` health every 15s
+ *    and automatically rotates SNI/Endpoint/Transport on DPI drop or throttle.
  */
-class MasqueTunnelService : Service() {
+class MasqueVpnService : VpnService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watchdogJob: Job? = null
-    private var activeProcess: Process? = null
-
-    override fun onBind(intent: Intent?): IBinder? = null
+    private var statsJob: Job? = null
+    private var usqueProcess: Process? = null
+    private var tun2socksProcess: Process? = null
+    private var tunInterface: ParcelFileDescriptor? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                stopTunnel()
+                stopAll()
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_START -> {
                 val socksPort = intent.getIntExtra(EXTRA_SOCKS_PORT, 1080)
-                startForeground(NOTIF_ID, buildNotification("در حال راه‌اندازی تونل MASQUE..."))
-                startFailoverWatchdog(socksPort)
+                startForeground(NOTIF_ID, buildNotification("در حال برقراری VPN واقعی MASQUE..."))
+                startVpnAndWatchdog(socksPort)
             }
         }
         return START_STICKY
     }
 
-    private fun startFailoverWatchdog(socksPort: Int) {
+    override fun onRevoke() {
+        appendLog("دسترسی VPN توسط سیستم یا VPN دیگر لغو شد.")
+        stopAll()
+        stopSelf()
+        super.onRevoke()
+    }
+
+    private fun startVpnAndWatchdog(socksPort: Int) {
         watchdogJob?.cancel()
+        statsJob?.cancel()
+
         val store = PreferencesStore(this)
         val account = store.loadAccount()
         val candidates = store.loadResults().filter { it.isWorking }
-            .ifEmpty { store.loadResults().take(5) }
+            .ifEmpty { store.loadResults().take(8) }
 
         if (account == null || candidates.isEmpty()) {
-            appendLog("خطا: ابتدا اکانت WARP ثبت کنید و اسکن را انجام دهید.")
-            updateState { copy(isRunning = false, statusText = "نیازمند اسکن اولیه") }
+            appendLog("خطا: ابتدا اکانت WARP ثبت کنید و یک اسکن انجام دهید.")
+            updateState { copy(isRunning = false, isVpnActive = false, statusText = "نیازمند اسکن اولیه") }
             stopSelf()
             return
         }
 
+        // Establish real Android TUN VPN interface (also disconnects any other active VPN!)
+        val vpnEstablished = establishSystemVpn(socksPort)
+        startTrafficStatsLoop()
+
         val usqueBin = File(applicationInfo.nativeLibraryDir, "libusque.so")
         watchdogJob = scope.launch {
-            updateState { copy(isRunning = true, socksPort = socksPort, statusText = "در حال اتصال...") }
+            updateState {
+                copy(
+                    isRunning = true,
+                    isVpnActive = vpnEstablished,
+                    socksPort = socksPort,
+                    statusText = if (vpnEstablished) "در حال اتصال VPN سیستم..." else "در حال اتصال پروکسی محلی...",
+                )
+            }
+
             var idx = 0
             while (isActive) {
                 val cand = candidates[idx % candidates.size]
+                if (idx > 0) {
+                    updateState { copy(failoverCount = failoverCount + 1) }
+                }
                 if (usqueBin.exists() && usqueBin.canExecute()) {
-                    runUsqueCandidate(usqueBin, account, cand, socksPort)
+                    runUsqueCandidate(usqueBin, account, cand, socksPort, vpnEstablished)
                 } else {
-                    appendLog("باینری libusque.so یافت نشد؛ پایش زنده تونل H2 بومی اجرا می‌شود.")
+                    appendLog("باینری libusque.so یافت نشد؛ حالت پایش زنده H2 بومی اجرا می‌شود.")
                     runNativeH2Keepalive(account, cand)
                 }
                 idx++
                 delay(1500)
+            }
+        }
+    }
+
+    private fun establishSystemVpn(socksPort: Int): Boolean {
+        return try {
+            val builder = Builder()
+                .setSession("MASQUE Pro (@miliconfig)")
+                .setMtu(1280)
+                .addAddress("10.10.0.2", 30)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer("1.1.1.1")
+                .addDnsServer("1.0.0.1")
+            // Prevent routing loop: exclude our own app (libusque.so) from the VPN TUN!
+            runCatching { builder.addDisallowedApplication(packageName) }
+
+            val pfd = builder.establish() ?: return false
+            tunInterface = pfd
+            appendLog("رابط VPN واقعی سیستم (TUN) فعال شد — سایر VPNهای مزاحم قطع شدند.")
+
+            // Launch native hev-socks5-tunnel bridge if bundled
+            val tun2socksBin = File(applicationInfo.nativeLibraryDir, "libtun2socks.so")
+            if (tun2socksBin.exists() && tun2socksBin.canExecute()) {
+                // Clear FD_CLOEXEC so child process inherits the TUN fd cleanly on Android
+                runCatching { Os.fcntlInt(pfd.fileDescriptor, OsConstants.F_SETFD, 0) }
+                val fdNum = pfd.fd
+                val cfgYml = File(filesDir, "tun2socks.yml")
+                cfgYml.writeText(
+                    """
+                    tunnel:
+                      mtu: 1280
+                      ipv4: 10.10.0.2
+                    socks5:
+                      port: $socksPort
+                      address: 127.0.0.1
+                      udp: 'udp'
+                    misc:
+                      task-stack-size: 20480
+                      connect-timeout: 5000
+                      read-write-timeout: 60000
+                      log-level: warn
+                    """.trimIndent()
+                )
+                tun2socksProcess = ProcessBuilder(
+                    tun2socksBin.absolutePath,
+                    cfgYml.absolutePath,
+                    fdNum.toString(),
+                ).redirectErrorStream(true).start()
+                appendLog("پل ترافیک سیستم (hev-socks5-tunnel -> 127.0.0.1:$socksPort) راه‌اندازی شد.")
+            } else {
+                appendLog("پل tun2socks در این بیلد نیست؛ پروکسی SOCKS5 روی 127.0.0.1:$socksPort فعال است.")
+            }
+            true
+        } catch (e: Exception) {
+            appendLog("هشدار ایجاد TUN: ${e.message} (ادامه در حالت SOCKS5)")
+            false
+        }
+    }
+
+    private fun startTrafficStatsLoop() {
+        val uid = Process.myUid()
+        val baseRx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
+        val baseTx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
+        var prevRx = baseRx
+        var prevTx = baseTx
+
+        statsJob = scope.launch {
+            while (isActive) {
+                delay(1000)
+                val curRx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(prevRx)
+                val curTx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(prevTx)
+                val rxRate = (curRx - prevRx).coerceAtLeast(0L)
+                val txRate = (curTx - prevTx).coerceAtLeast(0L)
+                prevRx = curRx
+                prevTx = curTx
+                updateState {
+                    copy(
+                        rxBytesPerSec = rxRate,
+                        txBytesPerSec = txRate,
+                        totalRxBytes = (curRx - baseRx).coerceAtLeast(0L),
+                        totalTxBytes = (curTx - baseTx).coerceAtLeast(0L),
+                    )
+                }
             }
         }
     }
@@ -101,6 +215,7 @@ class MasqueTunnelService : Service() {
         account: WarpMasqueAccount,
         cand: TunnelTestResult,
         socksPort: Int,
+        vpnMode: Boolean,
     ) {
         val updated = account.copy(
             endpointV4 = if (cand.transport == "h3") cand.endpoint else account.endpointV4,
@@ -120,21 +235,22 @@ class MasqueTunnelService : Service() {
         )
         if (cand.transport == "h2") cmd += "--http2"
 
-        appendLog("اتصال usque -> ${cand.transport.uppercase()} | ${cand.endpoint}:${cand.port} | SNI=${cand.sni}")
+        appendLog("اتصال -> ${cand.transport.uppercase()} | ${cand.endpoint}:${cand.port} | SNI=${cand.sni}")
         updateState {
             copy(
                 isRunning = true,
-                statusText = "متصل (SOCKS5: 127.0.0.1:$socksPort)",
+                isVpnActive = vpnMode,
+                statusText = if (vpnMode) "VPN متصل (${cand.transport.uppercase()})" else "پروکسی متصل (127.0.0.1:$socksPort)",
                 activeTransport = cand.transport.uppercase(),
                 activeEndpoint = "${cand.endpoint}:${cand.port}",
                 activeSni = cand.sni,
                 socksPort = socksPort,
             )
         }
-        updateNotification("متصل: ${cand.sni} (${cand.transport.uppercase()}) | 127.0.0.1:$socksPort")
+        updateNotification("متصل: ${cand.sni} (${cand.transport.uppercase()}) • @miliconfig")
 
         val proc = ProcessBuilder(cmd).redirectErrorStream(true).start()
-        activeProcess = proc
+        usqueProcess = proc
 
         delay(2500)
         var failures = 0
@@ -142,7 +258,7 @@ class MasqueTunnelService : Service() {
             val (ok, rtt, colo) = checkSocks5Trace("127.0.0.1", socksPort)
             if (ok) {
                 failures = 0
-                updateState { copy(lastRttMs = rtt, edgeColo = colo ?: "OK", statusText = "متصل و پایدار") }
+                updateState { copy(lastRttMs = rtt, edgeColo = colo ?: "CF") }
                 appendLog("سالم | SNI=${cand.sni} | RTT=${rtt}ms | Edge=${colo ?: "CF"}")
             } else {
                 failures++
@@ -155,7 +271,7 @@ class MasqueTunnelService : Service() {
             delay(15_000)
         }
         runCatching { proc.destroyForcibly() }
-        activeProcess = null
+        usqueProcess = null
     }
 
     private suspend fun runNativeH2Keepalive(account: WarpMasqueAccount, cand: TunnelTestResult) {
@@ -202,15 +318,12 @@ class MasqueTunnelService : Service() {
             val out = sock.getOutputStream()
             val inp = sock.getInputStream()
 
-            // SOCKS5 No-Auth Greeting
             out.write(byteArrayOf(5, 1, 0))
             out.flush()
             val greet = ByteArray(2)
             if (inp.read(greet) != 2 || greet[0] != 5.toByte() || greet[1] != 0.toByte()) {
                 return Triple(false, null, "SOCKS5 auth failed")
             }
-
-            // CONNECT 1.1.1.1:80
             val target = "1.1.1.1".toByteArray(Charsets.US_ASCII)
             val req = byteArrayOf(5, 1, 0, 3, target.size.toByte()) + target + byteArrayOf(0, 80)
             out.write(req)
@@ -219,8 +332,6 @@ class MasqueTunnelService : Service() {
             if (inp.read(rep) < 4 || rep[1] != 0.toByte()) {
                 return Triple(false, null, "SOCKS5 CONNECT failed")
             }
-
-            // HTTP GET /cdn-cgi/trace
             val http = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
             out.write(http.toByteArray(Charsets.US_ASCII))
             out.flush()
@@ -241,27 +352,41 @@ class MasqueTunnelService : Service() {
         }
     }
 
-    private fun stopTunnel() {
+    private fun stopAll() {
         watchdogJob?.cancel()
-        runCatching { activeProcess?.destroyForcibly() }
-        activeProcess = null
-        appendLog("تونل توسط کاربر متوقف شد.")
-        updateState { copy(isRunning = false, statusText = "متوقف", lastRttMs = null) }
+        statsJob?.cancel()
+        runCatching { usqueProcess?.destroyForcibly() }
+        runCatching { tun2socksProcess?.destroyForcibly() }
+        runCatching { tunInterface?.close() }
+        usqueProcess = null
+        tun2socksProcess = null
+        tunInterface = null
+        appendLog("تونل و VPN سیستم متوقف شدند.")
+        updateState {
+            copy(
+                isRunning = false,
+                isVpnActive = false,
+                statusText = "متوقف",
+                lastRttMs = null,
+                rxBytesPerSec = 0L,
+                txBytesPerSec = 0L,
+            )
+        }
     }
 
     override fun onDestroy() {
-        stopTunnel()
+        stopAll()
         scope.cancel()
         super.onDestroy()
     }
 
     private fun buildNotification(text: String): Notification {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val ch = NotificationChannel(CHANNEL_ID, "MASQUE Tunnel", NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(CHANNEL_ID, "MASQUE Pro VPN", NotificationManager.IMPORTANCE_LOW)
             getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("MASQUE SNI Finder")
+            .setContentTitle("MASQUE Pro • @miliconfig")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setOngoing(true)
@@ -269,16 +394,15 @@ class MasqueTunnelService : Service() {
     }
 
     private fun updateNotification(text: String) {
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIF_ID, buildNotification(text))
+        getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(text))
     }
 
     companion object {
-        const val ACTION_START = "ir.masque.snifinder.START"
-        const val ACTION_STOP = "ir.masque.snifinder.STOP"
+        const val ACTION_START = "ir.masque.snifinder.VPN_START"
+        const val ACTION_STOP = "ir.masque.snifinder.VPN_STOP"
         const val EXTRA_SOCKS_PORT = "socks_port"
-        private const val CHANNEL_ID = "masque_tunnel_channel"
-        private const val NOTIF_ID = 2026
+        private const val CHANNEL_ID = "masque_vpn_channel"
+        private const val NOTIF_ID = 3001
 
         private val _state = MutableStateFlow(TunnelRuntimeState())
         val state: StateFlow<TunnelRuntimeState> = _state.asStateFlow()
@@ -290,11 +414,11 @@ class MasqueTunnelService : Service() {
         private fun appendLog(msg: String) {
             val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
             val line = "[$ts] $msg"
-            _state.value = _state.value.copy(logs = (_state.value.logs + line).takeLast(60))
+            _state.value = _state.value.copy(logs = (_state.value.logs + line).takeLast(80))
         }
 
         fun start(context: Context, socksPort: Int = 1080) {
-            val intent = Intent(context, MasqueTunnelService::class.java).apply {
+            val intent = Intent(context, MasqueVpnService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_SOCKS_PORT, socksPort)
             }
@@ -306,7 +430,7 @@ class MasqueTunnelService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, MasqueTunnelService::class.java).apply { action = ACTION_STOP }
+            val intent = Intent(context, MasqueVpnService::class.java).apply { action = ACTION_STOP }
             context.startService(intent)
         }
     }
