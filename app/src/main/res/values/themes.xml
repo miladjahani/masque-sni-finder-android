@@ -1,0 +1,6 @@
+<resources>
+    <style name="Theme.MasqueSNIFinder" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#050A08</item>
+        <item name="android:navigationBarColor">#050A08</item>
+    </style>
+</resources>
