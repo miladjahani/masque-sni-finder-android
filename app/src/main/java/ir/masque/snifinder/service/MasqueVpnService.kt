@@ -9,7 +9,6 @@ import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
-import android.os.Process
 import android.system.Os
 import android.system.OsConstants
 import androidx.core.app.NotificationCompat
@@ -183,7 +182,7 @@ class MasqueVpnService : VpnService() {
     }
 
     private fun startTrafficStatsLoop() {
-        val uid = Process.myUid()
+        val uid = android.os.Process.myUid()
         val baseRx = TrafficStats.getUidRxBytes(uid).coerceAtLeast(0L)
         val baseTx = TrafficStats.getUidTxBytes(uid).coerceAtLeast(0L)
         var prevRx = baseRx
